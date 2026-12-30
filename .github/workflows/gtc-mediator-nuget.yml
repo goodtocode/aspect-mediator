@@ -1,38 +1,43 @@
 name: NuGet CI/CD
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 on:
   pull_request:
     branches: [main]
     paths:
       - .github/**
       - src/**
-      - README.md
-      - CHANGELOG.md
-      - CONTRIBUTING.md
-      - SECURITY.md
-      - SUPPORT.md
       - global.json
+      - NuGet.config
+      - Directory.Build.*
+      - '**/packages.lock.json'
   push:
     branches: [main]
     paths:
       - .github/**
       - src/**
-      - README.md
-      - CHANGELOG.md
-      - CONTRIBUTING.md
-      - SECURITY.md
-      - SUPPORT.md
       - global.json
+      - NuGet.config
+      - Directory.Build.*
+      - '**/packages.lock.json'
   workflow_dispatch:
     inputs:
       environment:
         description: "Environment to run"
+        type: choice
+        options:
+          - production
+          - all
         required: true
-        default: "development"
+        default: "production"
       runcd:
         description: "Run CD pipeline"
+        type: boolean
         required: true
-        default: "false"
+        default: false
 
 permissions:
   id-token: write
@@ -54,7 +59,6 @@ jobs:
   ci:
     name: "NuGet CI"
     runs-on: ubuntu-latest
-    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.event_name == 'push'
     environment: development
     env:
       RUNTIME_ENV: "Development"
@@ -63,15 +67,26 @@ jobs:
 
     steps:
       - name: checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - name: setup supported .NET SDKs
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@v6
         with:
           dotnet-version: |
             8.0.x
             10.0.x
             11.0.x
+          cache: false
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v6
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('**/*.sln', '**/*.csproj', '**/packages.lock.json') }}
+          restore-keys: |
+            nuget-${{ runner.os }}-
 
       - name: Get Semantic Version
         id: get_version
@@ -100,13 +115,43 @@ jobs:
           languages: csharp
 
       - name: Restore
-        run: dotnet restore ${{ env.SRC_PATH }}/${{ env.SRC_SLN }}
+        run: |
+          $arguments = @('${{ env.SRC_PATH }}/${{ env.SRC_SLN }}')
+          $lockFiles = @(Get-ChildItem -Path '${{ env.SRC_PATH }}' -Filter packages.lock.json -Recurse -File)
+          if ($lockFiles.Count -gt 0) {
+            $arguments += '--locked-mode'
+          }
+          & dotnet restore @arguments
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        shell: pwsh
+
+      - name: Audit NuGet vulnerabilities
+        run: |
+          $auditOutput = & dotnet list '${{ env.SRC_PATH }}/${{ env.SRC_SLN }}' package --vulnerable --include-transitive --format json --output-version 1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $audit = $auditOutput -join "`n" | ConvertFrom-Json
+          $vulnerablePackages = @()
+          foreach ($project in @($audit.projects)) {
+            foreach ($framework in @($project.frameworks)) {
+              if ($null -eq $framework) { continue }
+              $packages = @($framework.topLevelPackages) + @($framework.transitivePackages)
+              $vulnerablePackages += @($packages | Where-Object {
+                $null -ne $_ -and @($_.vulnerabilities).Count -gt 0
+              })
+            }
+          }
+          if ($vulnerablePackages.Count -gt 0) {
+            $vulnerablePackages | ConvertTo-Json -Depth 8
+            throw "NuGet vulnerability audit found $($vulnerablePackages.Count) vulnerable package references."
+          }
+          Write-Host 'NuGet vulnerability audit passed.'
+        shell: pwsh
 
       - name: Verify formatting
         run: dotnet format ${{ env.SRC_PATH }}/${{ env.SRC_SLN }} --verify-no-changes --no-restore
 
       - name: Build
-        run: dotnet build ${{ env.SRC_PATH }}/${{ env.SRC_SLN }} --configuration ${{ env.CONFIGURATION }} --no-restore
+        run: dotnet build ${{ env.SRC_PATH }}/${{ env.SRC_SLN }} --configuration ${{ env.CONFIGURATION }} --no-restore --warnaserror
 
       - name: Test all target frameworks
         run: |
@@ -118,7 +163,7 @@ jobs:
         shell: pwsh
 
       - name: Copy test results
-        if: always()
+        if: ${{ always() }}
         run: |
           foreach ($framework in @('net8.0', 'net10.0', 'net11.0')) {
             $destination = "TestResults-all/$framework"
@@ -131,14 +176,14 @@ jobs:
         shell: pwsh
 
       - name: Upload test results
-        uses: actions/upload-artifact@v4
-        if: always()
+        uses: actions/upload-artifact@v7
+        if: ${{ always() }}
         with:
           name: dotnet-results-all
           path: TestResults-all
 
       - name: Pack NuGet package
-        run: dotnet pack ${{ env.SRC_PATH }}/${{ env.PROJECT_PATH }}/${{ env.PROJECT_FILE }} --configuration ${{ env.CONFIGURATION }} --no-build --output nupkg_output --version ${{ steps.get_version.outputs.SEMANTIC_VERSION }} -p:EnablePackageValidation=true
+        run: dotnet pack ${{ env.SRC_PATH }}/${{ env.PROJECT_PATH }}/${{ env.PROJECT_FILE }} --configuration ${{ env.CONFIGURATION }} --no-build --no-restore --output nupkg_output --version ${{ steps.get_version.outputs.SEMANTIC_VERSION }} -p:EnablePackageValidation=true -p:TreatWarningsAsErrors=true
 
       - name: Validate package and consumers
         run: |
@@ -148,7 +193,7 @@ jobs:
         shell: pwsh
 
       - name: Upload NuGet package artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: nuget-package
           path: |
@@ -159,17 +204,14 @@ jobs:
         uses: github/codeql-action/analyze@v4
         if: ${{ !github.event.repository.private }}
 
-      - name: Generate coverage
+      - name: Generate coverage and enforce gate
         run: |
-          & "${{ env.SCRIPTS_PATH }}/ci/Get-CodeCoverage.ps1" -TestProjectFilter '${{ env.TEST_PROJECT }}' -Configuration '${{ env.CONFIGURATION }}' -TestRootPath '${{ env.SRC_PATH }}'
-
-
-
+          & "${{ env.SCRIPTS_PATH }}/ci/Get-CodeCoverage.ps1" -TestProjectFilter '${{ env.TEST_PROJECT }}' -Configuration '${{ env.CONFIGURATION }}' -TestRootPath '${{ env.SRC_PATH }}' -MinimumLineCoverage 80
         shell: pwsh
 
       - name: Upload Coverage Report
-        uses: actions/upload-artifact@v4
-        if: always()
+        uses: actions/upload-artifact@v7
+        if: ${{ always() }}
         with:
           name: coverage-report-all
           path: ${{ env.SRC_PATH }}/TestResults/Reports/**/index.html
@@ -180,16 +222,23 @@ jobs:
     needs: ci
     if: |
       (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-      (github.event_name == 'workflow_dispatch' && (github.event.inputs.runcd == 'true' || github.event.inputs.runcd == true))
+      (github.event_name == 'workflow_dispatch' && inputs.runcd && (inputs.environment == 'production' || inputs.environment == 'all'))
     environment: production
     env:
       NUGET_OUTPUT: "nupkg_output"
     steps:
       - name: Download NuGet package artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: nuget-package
-          path: nupkg_output
+          path: ${{ env.NUGET_OUTPUT }}
+
+      - name: NuGet Login (OIDC trusted publishing)
+        id: login
+        uses: NuGet/login@v1
+        with:
+          user: ${{ secrets.NUGET_USER }}
 
       - name: Publish to NuGet.org
-        run: dotnet nuget push nupkg_output/*.nupkg --api-key ${{ secrets.NUGET_API_KEY }} --source https://api.nuget.org/v3/index.json --skip-duplicate
+        run: dotnet nuget push ${{ env.NUGET_OUTPUT }}/*.nupkg --api-key ${{ steps.login.outputs.NUGET_API_KEY }} --source https://api.nuget.org/v3/index.json --skip-duplicate
+        shell: pwsh
