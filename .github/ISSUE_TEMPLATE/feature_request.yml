@@ -1,0 +1,19 @@
+name: Feature request
+description: Propose a focused, compatible improvement
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: Describe the use case, desired behavior, and compatibility considerations.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+  - type: input
+    id: package-version
+    attributes:
+      label: Current package version

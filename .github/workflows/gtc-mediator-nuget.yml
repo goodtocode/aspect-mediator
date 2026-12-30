@@ -1,28 +1,43 @@
 name: NuGet CI/CD
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 on:
   pull_request:
-    branches:
-      - main
+    branches: [main]
     paths:
-      - .github/workflows/gtc-mediator-nuget.yml
+      - .github/**
       - src/**
+      - global.json
+      - NuGet.config
+      - Directory.Build.*
+      - '**/packages.lock.json'
   push:
-    branches:
-      - main
+    branches: [main]
     paths:
-      - .github/workflows/gtc-mediator-nuget.yml
+      - .github/**
       - src/**
+      - global.json
+      - NuGet.config
+      - Directory.Build.*
+      - '**/packages.lock.json'
   workflow_dispatch:
     inputs:
       environment:
         description: "Environment to run"
+        type: choice
+        options:
+          - production
+          - all
         required: true
-        default: "development"
+        default: "production"
       runcd:
         description: "Run CD pipeline"
+        type: boolean
         required: true
-        default: "false"
+        default: false
 
 permissions:
   id-token: write
@@ -30,6 +45,7 @@ permissions:
   security-events: write
 
 env:
+  CI: "true"
   CONFIGURATION: "Release"
   SCRIPTS_PATH: "./.github/scripts"
   SRC_PATH: "./src"
@@ -38,51 +54,61 @@ env:
   SRC_SLN: "Goodtocode.Mediator.sln"
   TEST_PATH: "Goodtocode.Mediator.Tests"
   TEST_PROJECT: "Goodtocode.Mediator.Tests.csproj"
+
 jobs:
   ci:
     name: "NuGet CI"
     runs-on: ubuntu-latest
-    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.event_name == 'push'
     environment: development
-    strategy:
-      matrix:
-        DOTNET_VERSION: ["10.x"]
     env:
       RUNTIME_ENV: "Development"
-      CONFIGURATION: "Release"
       VERSION_MAJOR: '1'
       VERSION_MINOR: '1'
 
     steps:
       - name: checkout
-        uses: actions/checkout@v3
-
-      - name: dotnet version ${{ matrix.DOTNET_VERSION }}
-        uses: actions/setup-dotnet@v4
+        uses: actions/checkout@v7
         with:
-          dotnet-version: ${{ matrix.DOTNET_VERSION }}
+          fetch-depth: 0
+
+      - name: setup supported .NET SDKs
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+            11.0.x
+          cache: false
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v6
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('**/*.sln', '**/*.csproj', '**/packages.lock.json') }}
+          restore-keys: |
+            nuget-${{ runner.os }}-
 
       - name: Get Semantic Version
         id: get_version
         run: |
-          $json = & "${{ env.SCRIPTS_PATH }}/ci/Get-Version.ps1" -Major ${{ env.VERSION_MAJOR }} -Minor ${{ env.VERSION_MINOR }} -Patch $env:GITHUB_RUN_NUMBER
+          $preRelease = if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch' -and $env:GITHUB_REF -ne 'refs/heads/main') { "-preview.$env:GITHUB_RUN_ATTEMPT" } else { '' }
+          $json = & "${{ env.SCRIPTS_PATH }}/ci/Get-Version.ps1" -Major ${{ env.VERSION_MAJOR }} -Minor ${{ env.VERSION_MINOR }} -Patch $env:GITHUB_RUN_NUMBER -PreRelease $preRelease
           $versionObj = ($json | ConvertFrom-Json)
+          echo "PRERELEASE=$preRelease" >> $env:GITHUB_OUTPUT
           echo "SEMANTIC_VERSION=$($versionObj.SemanticVersion)" >> $env:GITHUB_OUTPUT
           echo "FILE_VERSION=$($versionObj.FileVersion)" >> $env:GITHUB_OUTPUT
           echo "ASSEMBLY_VERSION=$($versionObj.AssemblyVersion)" >> $env:GITHUB_OUTPUT
           echo "INFORMATIONAL_VERSION=$($versionObj.InformationalVersion)" >> $env:GITHUB_OUTPUT
         shell: pwsh
 
-      - name: Set-Version.ps1
+      - name: Set package build version
         run: |
-          $version = ${{ env.SCRIPTS_PATH }}/ci/Set-Version.ps1 -Path ${{ env.SRC_PATH }} -VersionToReplace 1.0.0 -Major ${{ env.VERSION_MAJOR }} -Minor ${{ env.VERSION_MINOR }} -Patch $env:GITHUB_RUN_NUMBER
+          $version = & "${{ env.SCRIPTS_PATH }}/ci/Set-Version.ps1" -Path ${{ env.SRC_PATH }} -VersionToReplace 1.0.0 -Major ${{ env.VERSION_MAJOR }} -Minor ${{ env.VERSION_MINOR }} -Patch $env:GITHUB_RUN_NUMBER -PreRelease "${{ steps.get_version.outputs.PRERELEASE }}"
           echo $version
-          echo "VERSION=$version" >> $GITHUB_ENV
         shell: pwsh
 
       - name: pipeline environment configuration
-        run: |
-          echo "ASPNETCORE_ENVIRONMENT=${{ env.RUNTIME_ENV }}" >> $GITHUB_ENV
+        run: echo "ASPNETCORE_ENVIRONMENT=${{ env.RUNTIME_ENV }}" >> $GITHUB_ENV
         shell: pwsh
 
       - name: Initialize CodeQL
@@ -90,83 +116,139 @@ jobs:
         with:
           languages: csharp
 
-      - name: Build
+      - name: Restore
         run: |
-          dotnet build ${{ env.SRC_PATH }}/${{ env.SRC_SLN }} --configuration ${{ env.CONFIGURATION }}
+          $arguments = @('${{ env.SRC_PATH }}/${{ env.SRC_SLN }}')
+          $lockFiles = @(Get-ChildItem -Path '${{ env.SRC_PATH }}' -Filter packages.lock.json -Recurse -File)
+          if ($lockFiles.Count -gt 0) {
+            $arguments += '--locked-mode'
+          }
+          & dotnet restore @arguments
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         shell: pwsh
 
-      - name: Test
+      - name: Audit NuGet vulnerabilities
         run: |
-          cd ${{ env.SRC_PATH }}/${{ env.TEST_PATH }}
-          dotnet run --configuration ${{ env.CONFIGURATION }} --no-build
+          $auditOutput = & dotnet list '${{ env.SRC_PATH }}/${{ env.SRC_SLN }}' package --vulnerable --include-transitive --format json --output-version 1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $audit = $auditOutput -join "`n" | ConvertFrom-Json
+          $vulnerablePackages = @()
+          foreach ($project in @($audit.projects)) {
+            foreach ($framework in @($project.frameworks)) {
+              if ($null -eq $framework) { continue }
+              $packages = @($framework.topLevelPackages) + @($framework.transitivePackages)
+              $vulnerablePackages += @($packages | Where-Object {
+                $null -ne $_ -and @($_.vulnerabilities).Count -gt 0
+              })
+            }
+          }
+          if ($vulnerablePackages.Count -gt 0) {
+            $vulnerablePackages | ConvertTo-Json -Depth 8
+            throw "NuGet vulnerability audit found $($vulnerablePackages.Count) vulnerable package references."
+          }
+          Write-Host 'NuGet vulnerability audit passed.'
+        shell: pwsh
+
+      - name: Verify formatting
+        run: dotnet format ${{ env.SRC_PATH }}/${{ env.SRC_SLN }} --verify-no-changes --no-restore
+
+      - name: Build
+        run: dotnet build ${{ env.SRC_PATH }}/${{ env.SRC_SLN }} --configuration ${{ env.CONFIGURATION }} --no-restore --warnaserror
+
+      - name: Test all target frameworks
+        run: |
+          Set-Location "${{ env.SRC_PATH }}/${{ env.TEST_PATH }}"
+          foreach ($framework in @('net8.0', 'net10.0', 'net11.0')) {
+            dotnet run --framework $framework --configuration ${{ env.CONFIGURATION }} --no-build
+            if ($LASTEXITCODE -ne 0) { throw "Tests failed for $framework." }
+          }
         shell: pwsh
 
       - name: Copy test results
         if: ${{ always() }}
         run: |
-          mkdir -p TestResults-${{ matrix.DOTNET_VERSION }}
-          if (Test-Path "${{ env.SRC_PATH }}/${{ env.TEST_PATH }}/bin/Release/net10.0/TestResults") {
-            Copy-Item -Path "${{ env.SRC_PATH }}/${{ env.TEST_PATH }}/bin/Release/net10.0/TestResults/*" -Destination "TestResults-${{ matrix.DOTNET_VERSION }}" -Recurse -Force
+          foreach ($framework in @('net8.0', 'net10.0', 'net11.0')) {
+            $destination = "TestResults-all/$framework"
+            New-Item -ItemType Directory -Path $destination -Force | Out-Null
+            $source = "${{ env.SRC_PATH }}/${{ env.TEST_PATH }}/bin/Release/$framework/TestResults"
+            if (Test-Path $source) {
+              Copy-Item -Path "$source/*" -Destination $destination -Recurse -Force
+            }
           }
         shell: pwsh
 
       - name: Upload test results
-        uses: actions/upload-artifact@v4
-        with:
-          name: dotnet-results-${{ matrix.DOTNET_VERSION }}
-          path: TestResults-${{ matrix.DOTNET_VERSION }}
+        uses: actions/upload-artifact@v7
         if: ${{ always() }}
+        with:
+          name: dotnet-results-all
+          path: TestResults-all
 
       - name: Pack NuGet package
+        run: dotnet pack ${{ env.SRC_PATH }}/${{ env.PROJECT_PATH }}/${{ env.PROJECT_FILE }} --configuration ${{ env.CONFIGURATION }} --no-build --no-restore --output nupkg_output --version ${{ steps.get_version.outputs.SEMANTIC_VERSION }} -p:EnablePackageValidation=true -p:TreatWarningsAsErrors=true
+
+      - name: Validate package and consumers
         run: |
-          dotnet pack ${{ env.SRC_PATH }}/${{ env.PROJECT_PATH }}/${{ env.PROJECT_FILE }} --configuration ${{ env.CONFIGURATION }} --no-build --output nupkg_output --version ${{ steps.get_version.outputs.SEMANTIC_VERSION }}
+          $package = Get-ChildItem "nupkg_output/*.nupkg" | Select-Object -First 1
+          $symbols = Get-ChildItem "nupkg_output/*.snupkg" | Select-Object -First 1
+          & "${{ env.SCRIPTS_PATH }}/ci/Test-NuGetPackage.ps1" -PackagePath $package.FullName -SymbolPackagePath $symbols.FullName -ExpectedTargetFrameworks @('net8.0', 'net10.0', 'net11.0')
         shell: pwsh
 
       - name: Upload NuGet package artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: nuget-package
-          path: nupkg_output/*.nupkg
+          path: |
+            nupkg_output/*.nupkg
+            nupkg_output/*.snupkg
 
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@v4
         if: ${{ !github.event.repository.private }}
 
-      - name: Run Coverage Script
+      - name: Generate coverage and enforce gate
         run: |
-          pwsh ${{ env.SCRIPTS_PATH }}/ci/Get-CodeCoverage.ps1 `
-            -TestProjectFilter '${{ env.TEST_PROJECT }}' `
-            -Configuration '${{ env.CONFIGURATION }}' `
-            -TestRootPath '${{ env.SRC_PATH }}'
+          & "${{ env.SCRIPTS_PATH }}/ci/Get-CodeCoverage.ps1" -TestProjectFilter '${{ env.TEST_PROJECT }}' -Configuration '${{ env.CONFIGURATION }}' -TestRootPath '${{ env.SRC_PATH }}' -MinimumLineCoverage 80
         shell: pwsh
 
       - name: Upload Coverage Report
-        uses: actions/upload-artifact@v4
-        with:
-          name: coverage-report-${{ matrix.DOTNET_VERSION }}
-          path: ${{ env.SRC_PATH }}/TestResults/Reports/**/index.html
+        uses: actions/upload-artifact@v7
         if: ${{ always() }}
+        with:
+          name: coverage-report-all
+          path: ${{ env.SRC_PATH }}/TestResults/Reports/**/index.html
 
   cd:
     name: "NuGet CD"
     runs-on: ubuntu-latest
     needs: ci
     if: |
-        (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-        (github.event_name == 'workflow_dispatch' && (github.event.inputs.runcd == 'true' || github.event.inputs.runcd == true))
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_dispatch' && inputs.runcd && (inputs.environment == 'production' || inputs.environment == 'all'))
+    # Approval is enforced by the GitHub production environment required reviewers, never by YAML alone.
     environment: production
-    strategy:
-      matrix:
-        DOTNET_VERSION: ["10.x"]
     env:
       NUGET_OUTPUT: "nupkg_output"
     steps:
       - name: Download NuGet package artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: nuget-package
-          path: nupkg_output
+          path: ${{ env.NUGET_OUTPUT }}
+
+      - name: Log pre-publish package and context
+        run: |
+          Get-ChildItem "${{ env.NUGET_OUTPUT }}/*.nupkg" | ForEach-Object {
+            Write-Host "Pre-publish package=$($_.BaseName) ref=$env:GITHUB_REF event=$env:GITHUB_EVENT_NAME"
+          }
+        shell: pwsh
+
+      - name: NuGet Login (OIDC trusted publishing)
+        id: login
+        uses: NuGet/login@v1
+        with:
+          user: ${{ secrets.NUGET_USER }}
 
       - name: Publish to NuGet.org
-        run: |
-          dotnet nuget push nupkg_output/*.nupkg --api-key ${{ secrets.NUGET_API_KEY }} --source https://api.nuget.org/v3/index.json --skip-duplicate
+        run: dotnet nuget push ${{ env.NUGET_OUTPUT }}/*.nupkg --api-key ${{ steps.login.outputs.NUGET_API_KEY }} --source https://api.nuget.org/v3/index.json --skip-duplicate
+        shell: pwsh

@@ -1,117 +1,115 @@
-####################################################################################
-# To execute
-#   1. In powershell, set security policy for this script: 
-#      Set-ExecutionPolicy Unrestricted -Scope Process -Force
-#   2. Change directory to the script folder:
-#      CD src (wherever your script is)
-#   3. In powershell, run script: 
-#      .\Get-CodeCoverage.ps1 -TestProjectFilter '*Tests*.csproj'
-# This script uses native .NET 10 code coverage (Microsoft.Testing.Platform)
-# Note: Due to MSTest 4.1.0 incompatibility with 'dotnet test' on .NET 10, this runs tests as executables
-####################################################################################
-
-Param(
-    [string]$TestProjectFilter = '*Tests*.csproj',    
-    [string]$Configuration = 'Release',
-    [string]$TestRootPath = ''
+[CmdletBinding()]
+param(
+    [string] $TestProjectFilter = '*.Tests.csproj',
+    [string] $Configuration = 'Release',
+    [string] $TestRootPath = '',
+    [string[]] $TargetFrameworks = @('net8.0', 'net10.0', 'net11.0'),
+    [double] $MinimumLineCoverage = 80
 )
-####################################################################################
-if ($IsWindows) {Set-ExecutionPolicy Unrestricted -Scope Process -Force}
-$VerbosePreference = 'SilentlyContinue' # 'Continue'
-####################################################################################
+
+$ErrorActionPreference = 'Stop'
 
 function Resolve-TestRootPath {
-    param(
-        [Parameter(Mandatory = $true)]
-        [System.IO.DirectoryInfo]$ScriptDir,
-        [Parameter(Mandatory = $false)]
-        [string]$OverridePath
-    )
+    param([System.IO.DirectoryInfo] $ScriptDirectory, [string] $OverridePath)
 
     if (-not [string]::IsNullOrWhiteSpace($OverridePath)) {
-        return Get-Item -Path (Resolve-Path -Path $OverridePath)
+        return (Resolve-Path -LiteralPath $OverridePath).Path
     }
 
-    $current = $ScriptDir
+    $current = $ScriptDirectory
     while ($null -ne $current) {
-        $srcCandidate = Join-Path $current.FullName 'src'
-        if (Test-Path -Path $srcCandidate) {
-            return Get-Item -Path $srcCandidate
+        $candidate = Join-Path $current.FullName 'src'
+        if (Test-Path -LiteralPath $candidate) {
+            return (Resolve-Path -LiteralPath $candidate).Path
         }
-
         $current = $current.Parent
     }
-
-    return $ScriptDir
+    return $ScriptDirectory.FullName
 }
 
-# Install required tools
-& dotnet tool install -g dotnet-reportgenerator-globaltool
-& dotnet tool install -g dotnet-coverage
+function Assert-LastExitCode {
+    param([string] $Operation)
+    if ($LASTEXITCODE -ne 0) {
+        throw "$Operation failed with exit code $LASTEXITCODE."
+    }
+}
 
-$timestamp = Get-Date -Format "yyyyMMdd-HHmmss"
-$scriptPath = Get-Item -Path $PSScriptRoot
-$testRootPath = Resolve-TestRootPath -ScriptDir $scriptPath -OverridePath $TestRootPath
-$reportOutputPath = Join-Path $testRootPath "TestResults\Reports\$timestamp"
+$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..\..')).Path
+$toolManifest = Join-Path $repoRoot '.config\dotnet-tools.json'
+$testRootPath = Resolve-TestRootPath -ScriptDirectory (Get-Item -LiteralPath $PSScriptRoot) -OverridePath $TestRootPath
+$reportOutputPath = Join-Path $testRootPath ("TestResults\Reports\{0}" -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
 
-New-Item -ItemType Directory -Force -Path $reportOutputPath 
-
-# Find test projects
-$testProjects = Get-ChildItem $testRootPath -Filter $TestProjectFilter -Recurse
-Write-Host "Found $($testProjects.Count) test projects."
-
-foreach ($project in $testProjects) {
-    $testProjectPath = $project.FullName
-    Write-Host "Running tests with coverage for project: $($project.BaseName)"
-
-    Write-Host "Building test project: $($project.BaseName)"
-    & dotnet build $testProjectPath --configuration $Configuration
-    
-    # Use 'dotnet run' instead of 'dotnet test' for MSTest runner projects
-    # This bypasses the VSTest target that's incompatible with .NET 10 SDK
-    Push-Location $project.DirectoryName
-    & dotnet run --configuration $Configuration --no-build -- --coverage
+Push-Location $repoRoot
+try {
+    & dotnet tool restore
+    Assert-LastExitCode 'Restore coverage tools'
+}
+finally {
     Pop-Location
 }
 
-# Collect all coverage files (Microsoft.Testing.Platform outputs .coverage files)
-$coverageFiles = Get-ChildItem -Path $testRootPath -Filter "*.coverage" -Recurse | Select-Object -ExpandProperty FullName
-
-if ($coverageFiles.Count -eq 0) {
-    Write-Warning "No coverage files found. Make sure your test projects have code coverage enabled."
-    exit 0
+$testProjects = @(Get-ChildItem -LiteralPath $testRootPath -Filter $TestProjectFilter -Recurse -File)
+if ($testProjects.Count -eq 0) {
+    throw "No test projects matched '$TestProjectFilter' under '$testRootPath'."
 }
 
-Write-Host "Found $($coverageFiles.Count) coverage file(s)"
+Get-ChildItem -LiteralPath $testRootPath -Filter '*.coverage' -Recurse -File | Remove-Item -Force
+New-Item -ItemType Directory -Force -Path $reportOutputPath | Out-Null
 
-# Convert binary .coverage files to XML format
-$coverageXmlFiles = @()
-foreach ($coverageFile in $coverageFiles) {
-    $xmlFile = $coverageFile -replace '\.coverage$', '.cobertura.xml'
-    Write-Host "Converting $coverageFile to XML format..."
-    & dotnet-coverage merge $coverageFile --output $xmlFile --output-format cobertura
-    if (Test-Path $xmlFile) {
-        $coverageXmlFiles += $xmlFile
+foreach ($project in $testProjects) {
+    & dotnet build $project.FullName --configuration $Configuration
+    Assert-LastExitCode "Build $($project.Name)"
+
+    Push-Location $project.DirectoryName
+    try {
+        foreach ($framework in $TargetFrameworks) {
+            & dotnet run --framework $framework --configuration $Configuration --no-build -- --coverage
+            Assert-LastExitCode "Coverage tests for $($project.Name) on $framework"
+        }
+    }
+    finally {
+        Pop-Location
     }
 }
 
-if ($coverageXmlFiles.Count -eq 0) {
-    Write-Warning "No XML coverage files were generated."
-    exit 0
+$coverageFiles = @(Get-ChildItem -LiteralPath $testRootPath -Filter '*.coverage' -Recurse -File)
+if ($coverageFiles.Count -eq 0) {
+    throw 'No .coverage files were generated.'
 }
 
-Write-Host "Generated $($coverageXmlFiles.Count) XML coverage file(s)"
-
-# Generate HTML report
-$coverageFilesArg = ($coverageXmlFiles -join ";")
-& reportgenerator -reports:$coverageFilesArg -targetdir:$reportOutputPath -reporttypes:Html
-
-Write-Host "Code coverage report generated at: $reportOutputPath"
-
-$reportIndexHtml = Join-Path $reportOutputPath "index.html"
-if (Test-Path $reportIndexHtml) {
-    Invoke-Item -Path $reportIndexHtml
+$coverageXmlFiles = @()
+foreach ($coverageFile in $coverageFiles) {
+    $xmlFile = $coverageFile.FullName -replace '\.coverage$', '.cobertura.xml'
+    Push-Location $repoRoot; try { & dotnet tool run dotnet-coverage -- merge $coverageFile.FullName --output $xmlFile --output-format cobertura
+    } finally { Pop-Location }; Assert-LastExitCode "Convert $($coverageFile.Name)"
+    if (-not (Test-Path -LiteralPath $xmlFile)) {
+        throw "Coverage conversion did not create '$xmlFile'."
+    }
+    $coverageXmlFiles += $xmlFile
 }
-else {
-    Write-Warning "Report index.html not found at: $reportIndexHtml"
+
+Push-Location $repoRoot
+try {
+    $reports = $coverageXmlFiles -join ';'
+    & dotnet tool run reportgenerator -- "-reports:$reports" "-targetdir:$reportOutputPath" "-reporttypes:Html;TextSummary"
+    Assert-LastExitCode 'Generate coverage report'
 }
+finally {
+    Pop-Location
+}
+
+$summaryPath = Join-Path $reportOutputPath 'Summary.txt'
+if (-not (Test-Path -LiteralPath $summaryPath)) {
+    throw 'Coverage report generation did not create Summary.txt.'
+}
+$summary = Get-Content -LiteralPath $summaryPath -Raw
+$lineCoverageMatch = [regex]::Match($summary, 'Line coverage:\s*([0-9]+(?:\.[0-9]+)?)%')
+if (-not $lineCoverageMatch.Success) {
+    throw 'Coverage summary did not contain line coverage.'
+}
+$lineCoverage = [double] $lineCoverageMatch.Groups[1].Value
+if ($lineCoverage -lt $MinimumLineCoverage) {
+    throw "Line coverage $lineCoverage% is below the required $MinimumLineCoverage%."
+}
+
+Write-Host "Code coverage: $lineCoverage%. Report: $reportOutputPath"

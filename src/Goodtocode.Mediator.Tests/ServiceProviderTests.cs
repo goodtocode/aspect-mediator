@@ -1,11 +1,11 @@
-﻿using Goodtocode.Mediator;
+using Goodtocode.Mediator;
 
 namespace Goodtocode.Mediator.Tests;
 
 [TestClass]
 public class ServiceProviderTests
 {
-    #pragma warning disable CA2263
+#pragma warning disable CA2263
     private class TestService { }
     private class AnotherService { }
 
@@ -97,5 +97,5 @@ public class ServiceProviderTests
         var result = provider.GetServices<TestService>().ToList();
         CollectionAssert.AreEqual(services, result);
     }
-    #pragma warning restore CA2263
+#pragma warning restore CA2263
 }
