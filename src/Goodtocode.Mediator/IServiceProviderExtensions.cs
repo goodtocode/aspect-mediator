@@ -1,4 +1,4 @@
-﻿using System.Reflection;
+using System.Reflection;
 
 namespace Goodtocode.Mediator;
 
@@ -35,7 +35,7 @@ internal static class IServiceProviderExtensions
     /// </summary>
     internal static object GetRequiredService(this IServiceProvider provider, Type serviceType)
     {
-        if (provider == null) throw new ArgumentNullException(nameof(provider));        
+        if (provider == null) throw new ArgumentNullException(nameof(provider));
         if (serviceType == null) throw new ArgumentNullException(nameof(serviceType));
 
         if (_isupportRequiredServiceType != null &&
